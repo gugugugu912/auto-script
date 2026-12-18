@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="panel_bg">#CC202020</color>
+    <color name="accent">#FF4FC3F7</color>
+    <color name="text_main">#FFFFFFFF</color>
+</resources>

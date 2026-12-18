@@ -1,0 +1,280 @@
+package com.myscript.auto
+
+import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.GestureDescription
+import android.graphics.Bitmap
+import android.graphics.Path
+import android.graphics.Point
+import android.graphics.Rect
+import android.os.Bundle
+import android.view.accessibility.AccessibilityNodeInfo
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.suspendCancellableCoroutine
+
+class Engine(private val svc: AutoService) {
+
+    var stopped = false
+    private var depth = 0
+
+    private fun log(s: String) = svc.log(s)
+
+    suspend fun runScript(s: Script) {
+        if (depth > 6) { log("调用层级过深，已中止"); return }
+        depth++
+        val times = if (s.repeat < 1) 1 else s.repeat
+        for (r in 1..times) {
+            if (stopped) break
+            log("【${s.name}】第 $r/$times 轮")
+            runList(s.steps)
+            if (stopped) break
+            if (r < times) delay(if (s.intervalMs < 0) 0 else s.intervalMs)
+        }
+        depth--
+    }
+
+    private suspend fun runList(list: List<Step>) {
+        for (st in list) {
+            if (stopped) return
+            exec(st)
+        }
+    }
+
+    private suspend fun exec(st: Step) {
+        if (stopped) return
+        log("→ ${st.desc()}")
+        when (st.type) {
+            "wait" -> delay(st.i("ms", 1000).toLong().coerceAtLeast(0))
+            "click" -> tap(st.i("x", 0).toFloat(), st.i("y", 0).toFloat())
+            "clickText" -> {
+                val n = findByText(st.s("text"), st.i("index", 0))
+                if (n == null) log("未找到文字：${st.s("text")}") else clickNode(n)
+            }
+            "clickId" -> {
+                val n = findById(st.s("id"), st.i("index", 0))
+                if (n == null) log("未找到ID：${st.s("id")}") else clickNode(n)
+            }
+            "swipe" -> swipe(
+                st.i("x1", 0).toFloat(), st.i("y1", 0).toFloat(),
+                st.i("x2", 0).toFloat(), st.i("y2", 0).toFloat(),
+                st.i("ms", 300).toLong()
+            )
+            "input" -> input(st.s("text"), st.s("id"))
+            "launch" -> launch(st.s("pkg"))
+            "back" -> { svc.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK); delay(400) }
+            "home" -> { svc.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME); delay(600) }
+            "toast" -> svc.toast(st.s("text"))
+            "stop" -> { stopped = true }
+            "image" -> {
+                val p = retryFind(st.i("retry", 5)) { shot ->
+                    val tpl = svc.loadTpl(st.s("img"))
+                    if (tpl == null) { log("模板图不存在"); null }
+                    else Vision.find(shot, tpl, st.i("threshold", 80))
+                }
+                if (p == null) log("图片未匹配")
+                else if (st.b("click")) tap(p.x.toFloat(), p.y.toFloat())
+            }
+            "ocr" -> {
+                val kw = st.s("keyword")
+                val r = retryFind(st.i("retry", 3)) { shot -> ocrFind(shot, kw) }
+                if (r == null) log("未识别到文字：$kw")
+                else if (st.b("click")) tap(r.centerX().toFloat(), r.centerY().toFloat())
+            }
+            "if" -> {
+                val ok = condition(st)
+                log("条件结果：$ok")
+                if (ok) runList(st.kids) else runList(st.els)
+            }
+            "loop" -> {
+                val c = st.i("count", 1).coerceAtLeast(1)
+                for (i in 1..c) {
+                    if (stopped) return
+                    log("循环 $i/$c")
+                    runList(st.kids)
+                }
+            }
+            "call" -> {
+                val target = Store.get(svc, st.s("sid"))
+                if (target == null) log("被调用脚本不存在") else runScript(target)
+            }
+            else -> log("未知步骤：${st.type}")
+        }
+        delay(120)
+    }
+
+    private suspend fun condition(st: Step): Boolean {
+        return when (st.s("cond", "text")) {
+            "text" -> findByText(st.s("text"), 0) != null
+            "image" -> retryFind(1) { shot ->
+                val tpl = svc.loadTpl(st.s("img"))
+                if (tpl == null) null else Vision.find(shot, tpl, 80)
+            } != null
+            "ocr" -> retryFind(1) { shot -> ocrFind(shot, st.s("text")) } != null
+            else -> false
+        }
+    }
+
+    private suspend fun <T> retryFind(times: Int, block: suspend (Bitmap) -> T?): T? {
+        val n = times.coerceAtLeast(1)
+        for (i in 1..n) {
+            if (stopped) return null
+            val shot = svc.shot()
+            if (shot == null) { log("截屏失败(需Android11+)"); return null }
+            val r = block(shot)
+            shot.recycle()
+            if (r != null) return r
+            if (i < n) delay(700)
+        }
+        return null
+    }
+
+    private suspend fun ocrFind(bmp: Bitmap, kw: String): Rect? {
+        if (kw.isEmpty()) return null
+        val items = suspendCancellableCoroutine<List<Vision.OcrItem>> { cont ->
+            Vision.ocr(bmp) { if (cont.isActive) cont.resumeWith(Result.success(it)) }
+        }
+        val hit = items.firstOrNull { it.text.contains(kw) }
+        return hit?.box
+    }
+
+    private fun roots(): List<AccessibilityNodeInfo> {
+        val out = mutableListOf<AccessibilityNodeInfo>()
+        try {
+            for (w in svc.windows) {
+                val r = w.root ?: continue
+                out.add(r)
+            }
+        } catch (_: Exception) {}
+        val r = svc.rootInActiveWindow
+        if (r != null) out.add(r)
+        return out
+    }
+
+    private fun collect(
+        root: AccessibilityNodeInfo,
+        pred: (AccessibilityNodeInfo) -> Boolean
+    ): List<AccessibilityNodeInfo> {
+        val out = mutableListOf<AccessibilityNodeInfo>()
+        val stack = ArrayDeque<AccessibilityNodeInfo>()
+        stack.addLast(root)
+        var guard = 0
+        while (stack.isNotEmpty() && guard < 4000) {
+            guard++
+            val n = stack.removeLast()
+            if (pred(n)) out.add(n)
+            for (i in 0 until n.childCount) {
+                val c = n.getChild(i) ?: continue
+                stack.addLast(c)
+            }
+        }
+        return out
+    }
+
+    private fun findByText(text: String, index: Int): AccessibilityNodeInfo? {
+        if (text.isEmpty()) return null
+        for (r in roots()) {
+            val hits = collect(r) { n ->
+                val t = n.text?.toString() ?: ""
+                val d = n.contentDescription?.toString() ?: ""
+                t.contains(text) || d.contains(text)
+            }
+            if (hits.isNotEmpty()) return hits.getOrNull(index) ?: hits.last()
+        }
+        return null
+    }
+
+    private fun findById(id: String, index: Int): AccessibilityNodeInfo? {
+        if (id.isEmpty()) return null
+        for (r in roots()) {
+            val hits = collect(r) { n ->
+                val v = n.viewIdResourceName ?: ""
+                v == id || v.endsWith("/$id") || v.endsWith(id)
+            }
+            if (hits.isNotEmpty()) return hits.getOrNull(index) ?: hits.last()
+        }
+        return null
+    }
+
+    private suspend fun clickNode(n: AccessibilityNodeInfo) {
+        var cur: AccessibilityNodeInfo? = n
+        var hop = 0
+        while (cur != null && hop < 6) {
+            if (cur.isClickable && cur.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                delay(300); return
+            }
+            cur = cur.parent; hop++
+        }
+        val b = Rect()
+        n.getBoundsInScreen(b)
+        tap(b.centerX().toFloat(), b.centerY().toFloat())
+    }
+
+    private suspend fun input(text: String, id: String) {
+        var n = if (id.isNotEmpty()) findById(id, 0) else null
+        if (n == null) {
+            for (r in roots()) {
+                val hits = collect(r) {
+                    it.isEditable ||
+                        (it.isFocused && it.className?.toString()?.contains("EditText") == true)
+                }
+                if (hits.isNotEmpty()) { n = hits[0]; break }
+            }
+        }
+        if (n == null) { log("没有可输入的输入框"); return }
+        val args = Bundle()
+        args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+        if (!n.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
+            clickNode(n); delay(300)
+            val a2 = Bundle()
+            a2.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+            n.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, a2)
+        }
+        delay(300)
+    }
+
+    private suspend fun tap(x: Float, y: Float) {
+        val p = Path()
+        p.moveTo(x, y)
+        val g = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(p, 0, 60))
+            .build()
+        gesture(g)
+        delay(350)
+    }
+
+    private suspend fun swipe(x1: Float, y1: Float, x2: Float, y2: Float, ms: Long) {
+        val p = Path()
+        p.moveTo(x1, y1); p.lineTo(x2, y2)
+        val g = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(p, 0, ms.coerceIn(50, 5000)))
+            .build()
+        gesture(g)
+        delay(400)
+    }
+
+    private suspend fun gesture(g: GestureDescription) {
+        suspendCancellableCoroutine<Unit> { cont ->
+            val ok = svc.dispatchGesture(g, object : AccessibilityService.GestureResultCallback() {
+                override fun onCompleted(d: GestureDescription?) {
+                    if (cont.isActive) cont.resumeWith(Result.success(Unit))
+                }
+                override fun onCancelled(d: GestureDescription?) {
+                    if (cont.isActive) cont.resumeWith(Result.success(Unit))
+                }
+            }, svc.mainHandler)
+            if (!ok && cont.isActive) cont.resumeWith(Result.success(Unit))
+        }
+    }
+
+    private suspend fun launch(pkg: String) {
+        if (pkg.isEmpty()) return
+        try {
+            val i = svc.packageManager.getLaunchIntentForPackage(pkg)
+            if (i == null) { log("应用未安装：$pkg"); return }
+            i.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+            svc.startActivity(i)
+            delay(2500)
+        } catch (e: Exception) {
+            log("启动失败：${e.message}")
+        }
+    }
+}

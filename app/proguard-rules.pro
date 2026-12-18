@@ -1,0 +1,3 @@
+-keep class com.google.mlkit.** { *; }
+-keep class com.myscript.auto.** { *; }
+-dontwarn com.google.mlkit.**
