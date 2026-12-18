@@ -24,6 +24,7 @@ class FloatUi(private val ctx: Context, private val svc: AutoService) {
     private val wm = ctx.getSystemService(Context.WINDOW_SERVICE) as WindowManager
     private var panel: LinearLayout? = null
     private var status: TextView? = null
+    private var recBtn: Button? = null
 
     fun show() {
         if (panel != null) return
@@ -47,7 +48,9 @@ class FloatUi(private val ctx: Context, private val svc: AutoService) {
 
         val row1 = LinearLayout(ctx)
         row1.orientation = LinearLayout.HORIZONTAL
-        row1.addView(btn("●录制") { svc.toggleRecord() })
+        val rb = btn("●录制") { svc.toggleRecord() }
+        recBtn = rb
+        row1.addView(rb)
         row1.addView(btn("■停止") { svc.stopAll() })
         root.addView(row1)
 
@@ -108,13 +111,20 @@ class FloatUi(private val ctx: Context, private val svc: AutoService) {
             }
         }
         panel = null
+        recBtn = null
     }
 
     fun setStatus(s: String) {
         status?.post { status?.text = s }
     }
 
-    // ================= 新增：屏幕取点 =================
+    fun setRecording(on: Boolean) {
+        recBtn?.post {
+            recBtn?.text = if (on) "■结束录制" else "●录制"
+        }
+    }
+
+    // ================= 屏幕取点 =================
     fun pickPoint(cb: (Int, Int) -> Unit) {
         val root = LinearLayout(ctx)
         root.orientation = LinearLayout.VERTICAL
@@ -154,7 +164,7 @@ class FloatUi(private val ctx: Context, private val svc: AutoService) {
         add(root)
     }
 
-    // ================= 新增：截图框选模板 =================
+    // ================= 截图框选模板 =================
     fun cropTemplate(screen: Bitmap, cb: (String) -> Unit) {
         val root = LinearLayout(ctx)
         root.orientation = LinearLayout.VERTICAL
