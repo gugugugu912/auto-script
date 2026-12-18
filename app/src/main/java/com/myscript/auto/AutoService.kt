@@ -217,4 +217,37 @@ class AutoService : AccessibilityService() {
         if (!f.exists()) return null
         return BitmapFactory.decodeFile(f.absolutePath)
     }
+
+    // ===== 供编辑页调用：屏幕取点 =====
+    fun pickPoint(cb: (Int, Int) -> Unit) {
+        mainHandler.post {
+            val ui = floatUi
+            if (ui == null) {
+                toast("悬浮面板未就绪，请重新开启无障碍")
+                return@post
+            }
+            ui.pickPoint(cb)
+        }
+    }
+
+    // ===== 供编辑页调用：延时截图后框选模板 =====
+    fun captureTemplate(delayMs: Long, cb: (String) -> Unit) {
+        scope.launch {
+            toast("${delayMs / 1000}秒后截图，请切到目标界面")
+            delay(delayMs)
+            val bmp = shot()
+            if (bmp == null) {
+                toast("截图失败（需安卓11+且无障碍已开启）")
+                cb("")
+                return@launch
+            }
+            val ui = floatUi
+            if (ui == null) {
+                toast("悬浮面板未就绪")
+                cb("")
+                return@launch
+            }
+            ui.cropTemplate(bmp) { name -> cb(name) }
+        }
+    }
 }
