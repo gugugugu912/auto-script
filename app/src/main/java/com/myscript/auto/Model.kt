@@ -34,7 +34,10 @@ class Step(
         for (f in sp.fields) {
             if (f.kind == Kind.BOOL) continue
             val v = s(f.key)
-            if (v.isNotEmpty()) parts.add("${f.label}=${if (v.length > 18) v.take(18) + "…" else v}")
+            if (v.isNotEmpty()) {
+                val show = if (f.kind == Kind.COND) Spec.condLabel(v) else v
+                parts.add("${f.label}=${if (show.length > 18) show.take(18) + "…" else show}")
+            }
         }
         if (parts.isNotEmpty()) sb.append("  ").append(parts.joinToString(" "))
         return sb.toString()
@@ -129,7 +132,7 @@ object Store {
     fun tplFile(c: Context, name: String) = File(c.filesDir, "tpl_$name.png")
 }
 
-enum class Kind { TEXT, NUM, IMAGE, SCRIPT, APP, BOOL }
+enum class Kind { TEXT, NUM, IMAGE, SCRIPT, APP, BOOL, COND }
 
 class Field(
     val key: String,
@@ -140,6 +143,15 @@ class Field(
 
 class Spec(val type: String, val label: String, val fields: List<Field>) {
     companion object {
+        val COND_OPTIONS = listOf(
+            "text" to "文字存在",
+            "image" to "图片存在",
+            "ocr" to "识别文字存在"
+        )
+
+        fun condLabel(k: String): String =
+            COND_OPTIONS.firstOrNull { it.first == k }?.second ?: k
+
         val ALL: List<Spec> = listOf(
             Spec("wait", "等待", listOf(Field("ms", "毫秒", Kind.NUM, "1000"))),
             Spec("clickText", "点击文字", listOf(Field("text", "文字"), Field("index", "第几个(0起)", Kind.NUM, "0"))),
@@ -152,7 +164,7 @@ class Spec(val type: String, val label: String, val fields: List<Field>) {
             Spec("home", "Home键", emptyList()),
             Spec("image", "识别图片", listOf(Field("img", "模板图", Kind.IMAGE), Field("threshold", "相似度%", Kind.NUM, "80"), Field("retry", "重试次数", Kind.NUM, "5"), Field("click", "找到后点击", Kind.BOOL, "1"))),
             Spec("ocr", "文字识别匹配", listOf(Field("keyword", "包含文字"), Field("click", "找到后点击", Kind.BOOL, "1"), Field("retry", "重试次数", Kind.NUM, "3"))),
-            Spec("if", "如果 IF", listOf(Field("cond", "条件(text/image/ocr)", Kind.TEXT, "text"), Field("text", "文字/关键字"), Field("img", "模板图", Kind.IMAGE))),
+            Spec("if", "如果 IF", listOf(Field("cond", "条件类型", Kind.COND, "text"), Field("text", "文字/关键字"), Field("img", "模板图", Kind.IMAGE), Field("threshold", "图片相似度%", Kind.NUM, "80"))),
             Spec("loop", "循环 LOOP", listOf(Field("count", "次数", Kind.NUM, "3"))),
             Spec("call", "调用其它脚本", listOf(Field("sid", "脚本", Kind.SCRIPT))),
             Spec("toast", "屏幕提示", listOf(Field("text", "内容", Kind.TEXT, "提示"))),

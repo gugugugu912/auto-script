@@ -4,20 +4,26 @@ import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.graphics.Bitmap
 import android.graphics.Path
-import android.graphics.Point
 import android.graphics.Rect
 import android.os.Bundle
 import android.view.accessibility.AccessibilityNodeInfo
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlin.coroutines.resume
 
 class Engine(private val svc: AutoService) {
 
     var stopped = false
     private var depth = 0
 
-    private fun log(s: String) = svc.log(s)
+    private val recognizer by lazy {
+        TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build())
+    }
 
+    private fun log(s: String) = svc.log(s)
     private val screenW get() = svc.resources.displayMetrics.widthPixels
     private val screenH get() = svc.resources.displayMetrics.heightPixels
 
@@ -33,9 +39,7 @@ class Engine(private val svc: AutoService) {
                 if (stopped) break
                 if (r < times) delay(if (s.intervalMs < 0) 0 else s.intervalMs)
             }
-        } finally {
-            depth--
-        }
+        } finally { depth-- }
     }
 
     private suspend fun runList(list: List<Step>) {
@@ -73,9 +77,8 @@ class Engine(private val svc: AutoService) {
 
             "image" -> {
                 val tpl = svc.loadTpl(st.s("img"))
-                if (tpl == null) {
-                    log("模板图不存在：${st.s("img")}")
-                } else {
+                if (tpl == null) log("模板图不存在：${st.s("img")}")
+                else {
                     val th = st.i("threshold", 80)
                     val p = retryFind(st.i("retry", 5)) { shot -> Vision.find(shot, tpl, th) }
                     if (p == null) log("图片未匹配")
@@ -87,7 +90,10 @@ class Engine(private val svc: AutoService) {
                 val kw = st.s("keyword")
                 val r = retryFind(st.i("retry", 3)) { shot -> ocrFind(shot, kw) }
                 if (r == null) log("未识别到文字：$kw")
-                else if (st.b("click")) tap(r.centerX().toFloat(), r.centerY().toFloat())
+                else {
+                    log("文字命中区域 ${r.left},${r.top}-${r.right},${r.bottom}")
+                    if (st.b("click")) tap(r.centerX().toFloat(), r.centerY().toFloat())
+                }
             }
 
             "if" -> {
@@ -112,9 +118,7 @@ class Engine(private val svc: AutoService) {
                 if (sid.isEmpty()) log("未选择被调用脚本")
                 else {
                     val target = Store.get(svc, sid)
-                    if (target == null) log("被调用脚本不存在")
-                    else if (target.id == sid && depth > 6) log("嵌套过深")
-                    else runScript(target)
+                    if (target == null) log("被调用脚本不存在") else runScript(target)
                 }
             }
 
@@ -123,7 +127,6 @@ class Engine(private val svc: AutoService) {
         delay(120)
     }
 
-    // 条件：给界面一点加载时间，最多试 3 次
     private suspend fun condition(st: Step): Boolean {
         val cond = st.s("cond", "text")
         for (i in 1..3) {
@@ -133,7 +136,7 @@ class Engine(private val svc: AutoService) {
                 "image" -> {
                     val tpl = svc.loadTpl(st.s("img"))
                     if (tpl == null) false
-                    else retryFind(1) { shot -> Vision.find(shot, tpl, 80) } != null
+                    else retryFind(1) { shot -> Vision.find(shot, tpl, st.i("threshold", 80)) } != null
                 }
                 "ocr" -> retryFind(1) { shot -> ocrFind(shot, st.s("text")) } != null
                 else -> false
@@ -153,28 +156,36 @@ class Engine(private val svc: AutoService) {
             val r = try { block(shot) } catch (e: Exception) { log("识别出错:${e.message}"); null }
             shot.recycle()
             if (r != null) return r
-            if (i < n) delay(950)   // 无障碍截图约1秒1次
+            if (i < n) delay(950)
         }
         return null
     }
 
+    /** 直接在原始截图上识别，返回命中文字的屏幕矩形 */
     private suspend fun ocrFind(bmp: Bitmap, kw: String): Rect? {
         if (kw.isEmpty()) return null
-        val items = suspendCancellableCoroutine<List<Vision.OcrItem>> { cont ->
-            Vision.ocr(bmp) { if (cont.isActive) cont.resumeWith(Result.success(it)) }
+        return suspendCancellableCoroutine { cont ->
+            recognizer.process(InputImage.fromBitmap(bmp, 0))
+                .addOnSuccessListener { res ->
+                    var hit: Rect? = null
+                    for (block in res.textBlocks) {
+                        for (line in block.lines) {
+                            if (line.text.contains(kw)) {
+                                val b = line.boundingBox
+                                if (b != null) { hit = Rect(b); break }
+                            }
+                        }
+                        if (hit != null) break
+                    }
+                    if (cont.isActive) cont.resume(hit)
+                }
+                .addOnFailureListener { if (cont.isActive) cont.resume(null) }
         }
-        val hit = items.firstOrNull { it.text.contains(kw) }
-        return hit?.box
     }
 
     private fun roots(): List<AccessibilityNodeInfo> {
         val out = mutableListOf<AccessibilityNodeInfo>()
-        try {
-            for (w in svc.windows) {
-                val r = w.root ?: continue
-                out.add(r)
-            }
-        } catch (_: Exception) {}
+        try { for (w in svc.windows) { val r = w.root ?: continue; out.add(r) } } catch (_: Exception) {}
         val r = svc.rootInActiveWindow
         if (r != null) out.add(r)
         return out
@@ -235,9 +246,7 @@ class Engine(private val svc: AutoService) {
         var cur: AccessibilityNodeInfo? = n
         var hop = 0
         while (cur != null && hop < 6) {
-            if (cur.isClickable && cur.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
-                delay(300); return
-            }
+            if (cur.isClickable && cur.performAction(AccessibilityNodeInfo.ACTION_CLICK)) { delay(300); return }
             cur = try { cur.parent } catch (_: Exception) { null }
             hop++
         }
@@ -251,8 +260,7 @@ class Engine(private val svc: AutoService) {
         if (n == null) {
             for (r in roots()) {
                 val hits = collect(r) {
-                    it.isEditable ||
-                        (it.isFocused && it.className?.toString()?.contains("EditText") == true)
+                    it.isEditable || (it.isFocused && it.className?.toString()?.contains("EditText") == true)
                 }
                 if (hits.isNotEmpty()) { n = hits[0]; break }
             }
@@ -274,10 +282,7 @@ class Engine(private val svc: AutoService) {
         val cy = y.coerceIn(1f, (screenH - 2).toFloat())
         val p = Path()
         p.moveTo(cx, cy)
-        val g = GestureDescription.Builder()
-            .addStroke(GestureDescription.StrokeDescription(p, 0, 60))
-            .build()
-        gesture(g)
+        gesture(GestureDescription.Builder().addStroke(GestureDescription.StrokeDescription(p, 0, 60)).build())
         delay(350)
     }
 
@@ -285,24 +290,17 @@ class Engine(private val svc: AutoService) {
         val p = Path()
         p.moveTo(x1.coerceIn(0f, screenW.toFloat()), y1.coerceIn(0f, screenH.toFloat()))
         p.lineTo(x2.coerceIn(0f, screenW.toFloat()), y2.coerceIn(0f, screenH.toFloat()))
-        val g = GestureDescription.Builder()
-            .addStroke(GestureDescription.StrokeDescription(p, 0, ms.coerceIn(50, 5000)))
-            .build()
-        gesture(g)
+        gesture(GestureDescription.Builder().addStroke(GestureDescription.StrokeDescription(p, 0, ms.coerceIn(50, 5000))).build())
         delay(400)
     }
 
     private suspend fun gesture(g: GestureDescription) {
         suspendCancellableCoroutine<Unit> { cont ->
             val ok = svc.dispatchGesture(g, object : AccessibilityService.GestureResultCallback() {
-                override fun onCompleted(d: GestureDescription?) {
-                    if (cont.isActive) cont.resumeWith(Result.success(Unit))
-                }
-                override fun onCancelled(d: GestureDescription?) {
-                    if (cont.isActive) cont.resumeWith(Result.success(Unit))
-                }
+                override fun onCompleted(d: GestureDescription?) { if (cont.isActive) cont.resume(Unit) }
+                override fun onCancelled(d: GestureDescription?) { if (cont.isActive) cont.resume(Unit) }
             }, svc.mainHandler)
-            if (!ok && cont.isActive) cont.resumeWith(Result.success(Unit))
+            if (!ok && cont.isActive) cont.resume(Unit)
         }
     }
 
@@ -314,8 +312,6 @@ class Engine(private val svc: AutoService) {
             i.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
             svc.startActivity(i)
             delay(2500)
-        } catch (e: Exception) {
-            log("启动失败：${e.message}")
-        }
+        } catch (e: Exception) { log("启动失败：${e.message}") }
     }
 }
