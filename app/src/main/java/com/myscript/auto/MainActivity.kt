@@ -2,16 +2,25 @@ package com.myscript.auto
 
 import android.content.Intent
 import android.graphics.Color
+import android.graphics.Typeface
+import android.net.Uri
 import android.os.Bundle
 import android.provider.Settings
+import android.text.InputType
+import android.view.Gravity
+import android.view.View
+import android.widget.ArrayAdapter
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import java.io.FileOutputStream
 
 class MainActivity : AppCompatActivity() {
 
@@ -167,20 +176,4 @@ class MainActivity : AppCompatActivity() {
     private fun numDlg(title: String, cur: String, cb: (String) -> Unit) {
         val et = EditText(this)
         et.setText(cur)
-        et.inputType = android.text.InputType.TYPE_CLASS_NUMBER
-        AlertDialog.Builder(this).setTitle(title).setView(et)
-            .setPositiveButton("确定") { _, _ -> cb(et.text.toString()) }
-            .setNegativeButton("取消", null).show()
-    }
-
-    private fun mkBtn(t: String, f: () -> Unit): Button {
-        val b = Button(this)
-        b.text = t
-        b.textSize = 12f
-        b.setOnClickListener { f() }
-        val p = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        p.setMargins(4, 4, 4, 4)
-        b.layoutParams = p
-        return b
-    }
-}
+        et.inputType = InputType.TYPE_CLASS_NUMBER
