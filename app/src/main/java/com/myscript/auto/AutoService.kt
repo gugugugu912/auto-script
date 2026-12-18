@@ -1,7 +1,10 @@
 package com.myscript.auto
 
 import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.AccessibilityServiceInfo
 import android.app.AlertDialog
+import android.content.ComponentName
+import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -10,9 +13,11 @@ import android.graphics.Rect
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
 import android.view.Display
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityManager
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -35,6 +40,45 @@ class AutoService : AccessibilityService() {
 
     companion object {
         var instance: AutoService? = null
+
+        // ★ 新增：无障碍开关是否已打开（读系统状态，不依赖 instance）
+        fun enabled(ctx: Context): Boolean {
+            val mine = ComponentName(ctx, AutoService::class.java)
+
+            // 方式一：官方 API，最准确
+            try {
+                val am = ctx.getSystemService(AccessibilityManager::class.java)
+                val list = am?.getEnabledAccessibilityServiceList(
+                    AccessibilityServiceInfo.FEEDBACK_ALL_MASK
+                ) ?: emptyList()
+                val hit = list.any { info ->
+                    val si = info.resolveInfo?.serviceInfo
+                    si != null &&
+                        si.packageName == mine.packageName &&
+                        si.name == mine.className
+                }
+                if (hit) return true
+            } catch (_: Exception) {
+            }
+
+            // 方式二：兜底读 Secure 设置（部分 ROM 上官方 API 会滞后）
+            return try {
+                val flat = Settings.Secure.getString(
+                    ctx.contentResolver,
+                    Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+                ) ?: return false
+                val full = mine.flattenToString()
+                val short = mine.flattenToShortString()
+                flat.split(':').any {
+                    it.equals(full, true) || it.equals(short, true)
+                }
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        // ★ 新增：服务是否真正连上了
+        fun connected(): Boolean = instance != null
     }
 
     val mainHandler = Handler(Looper.getMainLooper())
@@ -394,6 +438,36 @@ class AutoService : AccessibilityService() {
                 return@launch
             }
             ui.cropTemplate(bmp) { name -> cb(name) }
+        }
+    }
+
+    // ===== ★ 新增：供主界面调用，召回悬浮面板 =====
+    fun showPanel() {
+        mainHandler.post {
+            var ui = floatUi
+            if (ui == null) {
+                ui = FloatUi(this, this)
+                floatUi = ui
+            }
+            ui.show()   // show() 内部会 removeBubble()，最小化成球时也能还原
+            ui.setStatus("就绪")
+        }
+    }
+
+    // ===== ★ 新增：供编辑页调用，打开悬浮编辑器 =====
+    fun openEditor(scriptId: String) {
+        mainHandler.post {
+            if (Store.get(this, scriptId) == null) {
+                toast("脚本不存在")
+                return@post
+            }
+            if (floatUi == null) floatUi = FloatUi(this, this)
+            try {
+                OverlayEditor(this, this).open(scriptId)
+            } catch (e: Exception) {
+                toast("打开悬浮编辑器失败：${e.message}")
+                log("openEditor 出错：${e.message}")
+            }
         }
     }
 }
